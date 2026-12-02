@@ -41,6 +41,10 @@ import { onReport, REVERT_WINDOW_MS, type Shown } from './revert.ts';
  * Assistant vocabulary here, and `command()` maps the model's commands straight to `players/cmd/*`.
  */
 
+/** How long a fresh connection gets to answer `auth` and `players/all` before the attempt fails and
+ * is retried: a Music Assistant that is still starting accepts the socket but may not answer. */
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+
 export interface MusicAssistantOptions {
   /** Base URL, e.g. `http://mass.local:8095`. */
   url: string;
@@ -294,11 +298,6 @@ export class MusicAssistantIntegration extends BaseIntegration {
   #stopped = true;
   #retry = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
-
-  /** True once the initial handshake has succeeded at least once — only then does a later close
-   * count as a "drop" worth auto-reconnecting; a close during the *first* attempt is a connect()
-   * failure that the runtime's own startup retry loop owns (see `connect()`'s doc comment). */
-  #everConnected = false;
 
   constructor(options: MusicAssistantOptions) {
     super();
@@ -673,6 +672,7 @@ export class MusicAssistantIntegration extends BaseIntegration {
     );
 
     this.#socket = socket;
+    let established = false;
 
     socket.addEventListener('message', (event) => {
       this.#handle(String((event as MessageEvent).data));
@@ -691,10 +691,11 @@ export class MusicAssistantIntegration extends BaseIntegration {
 
         this.#pending.clear();
         reject(new Error('Music Assistant connection closed'));
-        // A close during the first handshake is this attempt failing (status is already
-        // 'error', set below) — only a drop after a prior success should move to 'disconnected'
-        // and trigger our own reconnect; a first-attempt failure is retried by the caller.
-        if (this.#everConnected) {
+        // Only the drop of a connection that finished its handshake is ours to retry here. A
+        // close during a handshake is that attempt failing: it throws below and its caller (the
+        // runtime at startup, `#scheduleReconnect` after a drop) schedules the one retry —
+        // scheduling here as well made every failure fork a second retry chain.
+        if (established) {
           this.setStatus('disconnected');
           if (!this.#stopped) {
             this.#scheduleReconnect();
@@ -712,12 +713,21 @@ export class MusicAssistantIntegration extends BaseIntegration {
 
     try {
       await Promise.race([opened, closed]);
-      await Promise.race([this.#authenticateAndLoad(), closed]);
-      this.#everConnected = true;
+      await Promise.race([this.#authenticateAndLoad(socket), closed]);
+      if (this.#socket !== socket) {
+        throw new Error('Music Assistant connection closed');
+      }
+
+      established = true;
       this.#retry = 0;
       this.setStatus('connected');
     } catch (error) {
-      this.setStatus('error');
+      // An attempt superseded by a newer socket must not overwrite what that one reported.
+      if (this.#socket === socket || this.#socket === undefined) {
+        this.#socket = undefined;
+        this.setStatus('error');
+      }
+
       socket.close();
       throw error;
     }
@@ -727,6 +737,7 @@ export class MusicAssistantIntegration extends BaseIntegration {
     const min = this.#options.reconnectMinMs ?? 500;
     const max = this.#options.reconnectMaxMs ?? 10_000;
     const delay = Math.min(max, min * 2 ** this.#retry++);
+    clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       if (this.#stopped) {
         return;
@@ -737,9 +748,9 @@ export class MusicAssistantIntegration extends BaseIntegration {
     }, delay);
   }
 
-  async #authenticateAndLoad(): Promise<void> {
-    await this.#send('auth', { token: this.#options.token });
-    const players = await this.#send('players/all', {});
+  async #authenticateAndLoad(socket: WebSocket): Promise<void> {
+    await this.#send('auth', { token: this.#options.token }, socket, HANDSHAKE_TIMEOUT_MS);
+    const players = await this.#send('players/all', {}, socket, HANDSHAKE_TIMEOUT_MS);
     const next = new Map<string, EntityInput>();
     this.#players.clear();
     if (Array.isArray(players)) {
@@ -1015,16 +1026,47 @@ export class MusicAssistantIntegration extends BaseIntegration {
     }
   }
 
-  #send(command: string, args: Record<string, unknown>): Promise<unknown> {
-    const socket = this.#socket;
-    if (!socket) {
+  /** Sends a command on the current socket (or the given one, for a handshake that has not
+   * become `#socket`'s owner yet). With `timeoutMs`, a Music Assistant that accepts the
+   * connection but never answers — it is still starting — fails the call instead of hanging it. */
+  #send(
+    command: string,
+    args: Record<string, unknown>,
+    on: WebSocket | undefined = this.#socket,
+    timeoutMs?: number,
+  ): Promise<unknown> {
+    if (!on) {
       return Promise.reject(new Error('Not connected'));
     }
 
     const messageId = String(this.#nextMessageId++);
     return new Promise((resolve, reject) => {
-      this.#pending.set(messageId, { resolve, reject });
-      socket.send(JSON.stringify({ message_id: messageId, command, args }));
+      const timer =
+        timeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              this.#pending.delete(messageId);
+              reject(new Error(`Music Assistant did not answer ${command}`));
+            }, timeoutMs);
+
+      this.#pending.set(messageId, {
+        resolve: (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+
+      try {
+        on.send(JSON.stringify({ message_id: messageId, command, args }));
+      } catch (error) {
+        this.#pending.delete(messageId);
+        clearTimeout(timer);
+        reject(error);
+      }
     });
   }
 

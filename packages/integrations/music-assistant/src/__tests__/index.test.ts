@@ -49,7 +49,7 @@ const player = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-function make(options: { reconnectMinMs?: number } = {}) {
+function make(options: { reconnectMinMs?: number; reconnectMaxMs?: number } = {}) {
   FakeSocket.instances = [];
   const ma = new MusicAssistantIntegration({
     url: 'http://mass.local:8095',
@@ -241,6 +241,60 @@ test('reconnects with backoff after the connection drops, and resumes serving st
   await driveHandshake(socket, [player({ playback_state: 'paused' })]);
   expect(ma.status).toBe('connected');
   expect(ma.getEntity('kitchen_speaker')).toMatchObject({ playback: 'paused' });
+});
+
+test('keeps retrying when reconnect attempts fail, one attempt at a time', async () => {
+  const { ma, socket } = make({ reconnectMinMs: 100, reconnectMaxMs: 400 });
+  await connect(ma, socket);
+  socket().close();
+  // Music Assistant is restarting: each attempt is refused (an 'error', then a 'close').
+  for (let attempt = 0; attempt < 6; attempt++) {
+    await vi.advanceTimersByTimeAsync(400);
+    const refused = socket();
+    refused.dispatchEvent(new Event('error'));
+    refused.close();
+    await flush();
+    expect(ma.status).toBe('error');
+  }
+
+  // Two failures per cycle would have doubled the sockets each time; it is one per attempt.
+  expect(FakeSocket.instances.length).toBeLessThan(12);
+  await vi.advanceTimersByTimeAsync(400);
+  await driveHandshake(socket, [player()]);
+  expect(ma.status).toBe('connected');
+  expect(ma.getEntity('kitchen_speaker')).toMatchObject({ playback: 'playing' });
+});
+
+test('a Music Assistant that accepts the socket but never answers is retried', async () => {
+  const { ma, socket } = make({ reconnectMinMs: 100, reconnectMaxMs: 400 });
+  await connect(ma, socket);
+  socket().close();
+  await vi.advanceTimersByTimeAsync(100);
+  const silent = socket();
+  silent.open(); // opened, auth sent, never answered
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(ma.status).not.toBe('connected');
+  await vi.advanceTimersByTimeAsync(400);
+  expect(socket()).not.toBe(silent);
+  await driveHandshake(socket);
+  expect(ma.status).toBe('connected');
+});
+
+test('a close during a failed attempt does not overwrite a newer connection', async () => {
+  const { ma, socket } = make({ reconnectMinMs: 100 });
+  await connect(ma, socket);
+  socket().close();
+  await vi.advanceTimersByTimeAsync(100);
+  const first = socket();
+  first.open();
+  await flush();
+  first.close(); // drops mid-handshake
+  await vi.advanceTimersByTimeAsync(1_000);
+  await driveHandshake(socket);
+  expect(ma.status).toBe('connected');
+  first.close();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(ma.status).toBe('connected');
 });
 
 test('disconnect() stops pending reconnect attempts', async () => {
